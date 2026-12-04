@@ -361,11 +361,16 @@ export async function terminateBridgeProcess(
 /**
  * Best-effort `POST /shutdown`. False when nothing accepted it: the port is
  * closed, held by an older bridge without the endpoint, or the pid was reused
- * by an unrelated process.
+ * by an unrelated process. `Connection: close` keeps Node's keep-alive agent
+ * from parking the socket on the bridge, where it would hold the bridge's
+ * `server.close()` (and exit) open past the wait in
+ * {@link terminateBridgeProcess}; the bridge also closes it from its side.
  */
 async function requestBridgeShutdown(port: number): Promise<boolean> {
   try {
-    await httpPost(port, "/shutdown", {}, HEALTH_TIMEOUT_MS);
+    await httpPost(port, "/shutdown", {}, HEALTH_TIMEOUT_MS, {
+      Connection: "close",
+    });
     return true;
   } catch {
     return false;

@@ -1667,7 +1667,12 @@ describe("bridges this process may not signal (process sandbox)", () => {
     writeFileSync(pidFile, JSON.stringify({ pid: FAKE_PID, port }));
   }
 
-  function startBridge(onShutdown: () => void): Promise<{
+  // The fake bridge answers /shutdown without reading the body or closing the
+  // connection, as bridges before the keep-alive fix did, so it also covers
+  // `stop` against an already-running older bridge.
+  function startBridge(
+    onShutdown: (closeServer: () => Promise<void>) => void,
+  ): Promise<{
     port: number;
     shutdowns: number;
     close: () => Promise<void>;
@@ -1678,7 +1683,9 @@ describe("bridges this process may not signal (process sandbox)", () => {
         res.setHeader("Content-Type", "application/json");
         if (req.method === "POST" && req.url === "/shutdown") {
           state.shutdowns += 1;
-          res.end(JSON.stringify({ status: "ok" }), onShutdown);
+          res.end(JSON.stringify({ status: "ok" }), () =>
+            onShutdown(state.close),
+          );
           return;
         }
         if (req.url?.startsWith("/health")) {
@@ -1726,6 +1733,21 @@ describe("bridges this process may not signal (process sandbox)", () => {
     } finally {
       await bridge.close();
     }
+  });
+
+  it("stopBridge does not hold the bridge's server.close() open on a keep-alive socket", async () => {
+    // Like runBridge, the bridge exits only once server.close() completes.
+    // A keep-alive socket parked by the CLI used to hold that close past the
+    // window stopBridge waits for the pid, so a sandboxed stop failed loud.
+    const bridge = await startBridge((closeServer) => {
+      void closeServer().then(() => {
+        gone = true;
+      });
+    });
+    writePid(bridge.port);
+
+    await expect(stopBridge()).resolves.toBe(true);
+    expect(bridge.shutdowns).toBe(1);
   });
 
   it("stopBridge fails loud when the bridge neither takes a signal nor stops on request", async () => {
