@@ -617,6 +617,14 @@ export async function handleBridgeRequest(
     }
 
     if (req.method === "POST" && req.url === "/shutdown" && hooks.onShutdown) {
+      // Drain the (ignored) body, then close this connection with the
+      // response. The CLI's request rides a keep-alive socket (Node's global
+      // agent default), and a kept-open or half-read socket holds
+      // `server.close()` - and so the bridge's exit - for the full keep-alive
+      // timeout, past the window `stop` waits for the pid to go. Unread body
+      // bytes would also make the close a reset the CLI reads as a refusal.
+      await readRequestBody(req);
+      res.setHeader("Connection", "close");
       writeJson(res, 200, { status: "ok" });
       res.once("finish", hooks.onShutdown);
       return;

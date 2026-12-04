@@ -1,6 +1,6 @@
 import { describe, expect, it, beforeEach, afterEach, vi } from "vitest";
 import { execFileSync } from "node:child_process";
-import { IncomingMessage, ServerResponse, request } from "node:http";
+import { Agent, IncomingMessage, ServerResponse, request } from "node:http";
 import { Socket, type AddressInfo } from "node:net";
 import {
   existsSync,
@@ -2678,6 +2678,59 @@ describe("createBridgeServer", () => {
       await vi.waitFor(() => expect(onShutdown).toHaveBeenCalledTimes(1));
     } finally {
       await closeServer(server);
+    }
+  });
+
+  it("closes the /shutdown connection so a keep-alive client cannot hold server.close() open", async () => {
+    // runBridge exits only after server.close() completes. A keep-alive
+    // socket (Node's global agent default) with an unread body used to hold
+    // that close for the whole keep-alive timeout, past `stop`'s wait.
+    const agent = new Agent({ keepAlive: true });
+    let closedAt = 0;
+    const server = createBridgeServer(
+      healthyClient,
+      "worker-1",
+      undefined,
+      () => {
+        server.close(() => {
+          closedAt = Date.now();
+        });
+      },
+    );
+    server.keepAliveTimeout = 60_000;
+    try {
+      const port = await listen(server);
+      const response = await new Promise<{ status?: number; body: string }>(
+        (resolveResponse, reject) => {
+          const req = request(
+            {
+              hostname: "127.0.0.1",
+              port,
+              path: "/shutdown",
+              method: "POST",
+              agent,
+              headers: { "Content-Type": "application/json" },
+            },
+            (res) => {
+              let body = "";
+              res.on("data", (chunk) => (body += chunk));
+              res.on("end", () =>
+                resolveResponse({ status: res.statusCode, body }),
+              );
+            },
+          );
+          req.on("error", reject);
+          req.end("{}");
+        },
+      );
+      expect(response.status).toBe(200);
+      expect(JSON.parse(response.body)).toEqual({ status: "ok" });
+      await vi.waitFor(() => expect(closedAt).toBeGreaterThan(0), {
+        timeout: 2000,
+      });
+    } finally {
+      agent.destroy();
+      if (closedAt === 0) await closeServer(server);
     }
   });
 
